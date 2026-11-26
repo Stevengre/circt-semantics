@@ -1,4 +1,4 @@
-"""持久化逐层调查；保存动作和身份，恢复时重新读取工件并重放，绝不信任缓存值。"""
+"""持久化逐层调查；保存动作、身份及核验策略，恢复时按原策略重放。"""
 
 from __future__ import annotations
 
@@ -142,6 +142,7 @@ class InvestigationSession:
     def __init__(self, path: Path, document: dict[str, Any], relocations: dict[str, Path]) -> None:
         """内部初始化；使用 create/resume 建立经过验证的会话。"""
         self.path, self.document, self.relocations = path, document, relocations
+        self.verify_artifacts = document.get('verify_artifacts', False)
         self.budget = SessionBudget.from_dict(document['budget'])
         self.queries: dict[str, _Investigation] = {}
         self.selected: str | None = None
@@ -181,6 +182,7 @@ class InvestigationSession:
             'kind': 'trace_investigation_session',
             'run': trace_run.run_reference(destination).to_dict(),
             'budget': (budget or SessionBudget()).to_dict(),
+            'verify_artifacts': trace_run.verify_artifacts,
             'journal': [],
         }
         document['header_sha256'] = _hash({key: value for key, value in document.items() if key != 'journal'})
@@ -201,6 +203,7 @@ class InvestigationSession:
         actor: str,
         budget: Budget | None = None,
         relocations: dict[str, Path] | None = None,
+        verify_artifacts: bool | None = None,
     ) -> InvestigationSession:
         """校验日志链、原始工件并重放成功动作；重放同样消耗会话累计预算。"""
         path = Path(path).absolute()
@@ -210,6 +213,9 @@ class InvestigationSession:
             raise TraceError(StopCode.MISSING_ARTIFACT, '会话文件不可读', path=str(path)) from error
         cls._validate(document)
         session = cls(path, document, dict(relocations or {}))
+        if verify_artifacts is not None and verify_artifacts != session.verify_artifacts:
+            session.close()
+            raise TraceError(StopCode.INVALID_INPUT, '恢复必须沿用会话记录的工件校验策略')
         intents = {item['sequence']: item for item in document['journal'] if item['kind'] == 'intent'}
         committed = [
             intents[item['intent']]
@@ -251,6 +257,8 @@ class InvestigationSession:
             raise TraceError(StopCode.INVALID_INPUT, '不是调查会话')
         if document.get('schema_version') != 1:
             raise TraceError(StopCode.UNSUPPORTED_SCHEMA, '不支持此会话版本')
+        if type(document.get('verify_artifacts', False)) is not bool:
+            raise TraceError(StopCode.INVALID_INPUT, 'verify_artifacts 必须为布尔值')
         header = {key: value for key, value in document.items() if key not in {'journal', 'header_sha256'}}
         if document.get('header_sha256') != _hash(header) or not isinstance(document.get('journal'), list):
             raise TraceError(StopCode.HASH_MISMATCH, '会话头哈希不一致')
@@ -408,7 +416,12 @@ class InvestigationSession:
         states = sum(run.reader.states_read - self._before.get(id(run), (0, 0))[1] for run in self._runs)
         if states >= self._active_budget.max_states:
             raise TraceError(StopCode.STATE_BUDGET, '调查动作累计解码状态预算耗尽')
-        run = ActionRun.open(self._path(reference.path), budget=self._remaining_budget(), relocations=self.relocations)
+        run = ActionRun.open(
+            self._path(reference.path),
+            budget=self._remaining_budget(),
+            relocations=self.relocations,
+            verify_artifacts=self.verify_artifacts,
+        )
         self._runs.append(run)
         run.reader.deadline = self._deadline
         if run.manifest.run_id != reference.id or run.manifest_sha256 != reference.sha256:
@@ -446,6 +459,7 @@ class InvestigationSession:
                 dict(engine.run.checked_states),
                 set(engine.run.checked_history),
                 dict(engine.run.verified_artifacts),
+                dict(engine.run.accessed_artifacts),
             )
         return result
 
@@ -470,6 +484,7 @@ class InvestigationSession:
                 engine.run.checked_states,
                 engine.run.checked_history,
                 engine.run.verified_artifacts,
+                engine.run.accessed_artifacts,
             ) = snapshot[key]
 
     def _action(
@@ -551,12 +566,8 @@ class InvestigationSession:
         investigation = self.queries[query_id]
         engine = investigation.engine
         self._configure(engine)
-        # 每次动作都确认 manifest 身份，包含不读取值的 select/revisit。
+        # 动作边界仅检查运行快照；不为 select/revisit 重扫全部已访问状态。
         engine.run._unchanged()
-        for state_id in engine.run.checked_states:
-            key = engine.run.states[state_id].artifact
-            if key is not None:
-                engine.run.resolve(engine.run.manifest.artifacts[key])
         node = request.get('node')
         if node is not None and node not in engine.nodes:
             raise TraceError(StopCode.INVALID_INPUT, '节点不属于此查询', node=node)
@@ -630,7 +641,9 @@ class InvestigationSession:
                 ) -> tuple[CheckRecord, ...]:
                     return import_checks(run, topology, format, expected, observations, carrier=carrier)
 
-            facade = SharedCheckRun(run.path, run.manifest.run_id, run.manifest_sha256, run.relocations)
+            facade = SharedCheckRun(
+                run.path, run.manifest.run_id, run.manifest_sha256, run.relocations, self.verify_artifacts
+            )
             check_path = facade.resolve_record(request.check, carrier)
             contents = self._read_verified(check_path, text_limit=self._active_budget.max_state_bytes)
             assert isinstance(contents, bytes)

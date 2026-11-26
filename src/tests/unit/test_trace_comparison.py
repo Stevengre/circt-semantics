@@ -269,7 +269,7 @@ def test_input_values_are_compared_and_tampering_is_rejected(tmp_path: Path) -> 
         ).to_json()
     )
     contract = _contract(path, path)
-    with RunArtifacts.open(path) as run:
+    with RunArtifacts.open(path, verify_artifacts=True) as run:
         events = _input_values(run, contract, 'left')
         assert events == [{'time': 0, 'inputs': {'a': {'width': 8, 'value': 7}}}]
         inputs.write_text(inputs.read_text().replace('7', '8'))
@@ -290,7 +290,10 @@ def test_public_pair_rejects_synthetic_profile(tmp_path: Path) -> None:
     assert caught.value.code == StopCode.UNSUPPORTED_SEMANTICS
 
 
-def test_profile_gate_rejects_legacy_record_only_binding(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    'binding', ['source_verified_definition_recorded', 'source_recorded_definition_build_recorded']
+)
+def test_profile_gate_rejects_legacy_record_only_binding(tmp_path: Path, binding: str) -> None:
     """缺编译定义原字节的历史 profile 不能升级为双运行完整核验。"""
     path = small_run(tmp_path)
     design = path.parent / 'design.mlir'
@@ -300,9 +303,7 @@ def test_profile_gate_rejects_legacy_record_only_binding(tmp_path: Path) -> None
     path.write_text(replace(manifest, artifacts=dict(manifest.artifacts, execution_ir=ref)).to_json())
     contract = _contract(path, path)
     side = replace(contract.left, execution_ir_sha256=ref.sha256)
-    legacy = SemanticsProfile(
-        contract.semantics_source_sha256, contract.definition_sha256, False, 'source_verified_definition_recorded'
-    )
+    legacy = SemanticsProfile(contract.semantics_source_sha256, contract.definition_sha256, False, binding)
     with RunArtifacts.open(path) as run, pytest.raises(TraceError) as caught:
         _side(run, side, contract, legacy)
     assert caught.value.code == StopCode.UNSUPPORTED_SEMANTICS

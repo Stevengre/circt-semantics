@@ -37,6 +37,8 @@ from .vcd import KVCD
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from .trace.kore import DecodedState
+
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_.$-]*'
 
 
@@ -65,10 +67,14 @@ def _atomic_text(path: Path, text: str) -> None:
 class _TraceCapture:
     """只增加运行身份与索引；索引中不发布滚动状态的持久引用。"""
 
-    def __init__(self, work: Path, top: str, keep_states: bool, evaluations: int) -> None:
+    def __init__(self, work: Path, top: str, keep_states: bool, evaluations: int, trace_format: str = 'json') -> None:
         """为本次运行分配独立身份，初始化尚未核验的协议、状态链和工件引用。"""
         self.work = work
         self.keep_states = keep_states
+        from .trace.projection import ProjectionWriter
+
+        self.projection: ProjectionWriter | None = None
+        self.projected_state: DecodedState | None = None
         self.artifacts: dict[str, ArtifactRef] = {}
         self.states: list[StateIndexEntry | DumpIndexEntry] = []
         # current 指向最近尝试，materialized 指向最近实际产出状态的尝试；超时时二者可能不同。
@@ -80,6 +86,8 @@ class _TraceCapture:
             protocol={'evaluations_per_input': evaluations, 'sampling_phase': 'dump', 'status': 'not_checked'},
             state_coverage={'keep_states': keep_states, 'status': 'not_checked'},
         )
+        if trace_format == 'json':
+            self.projection = ProjectionWriter(work, self.manifest.run_id)
 
     def artifact(self, key: str, path: Path, role: str, raw: Path | None = None) -> ArtifactRef:
         """登记相对于工作目录的文件引用；提供 raw 时同时记录 gzip 归档的解压身份。"""
@@ -233,10 +241,24 @@ class _TraceCapture:
         except BaseException:
             self.states[self.current] = replace(entry, completion=CompletionEvidence(status='incomplete'))
             raise
-        self.states[self.current] = replace(
+        completed_entry = replace(
             entry,
             completion=CompletionEvidence(status='completed', details={'checker': 'simulate_terminal_cells_v1'}),
         )
+        self.states[self.current] = completed_entry
+        if self.projection is not None:
+            captured = self.projection.capture(
+                state,
+                state_id=entry.state_id,
+                predecessor=entry.predecessor,
+                phase=entry.phase,
+                source_sha256=entry.content_sha256,
+            )
+            self.artifacts['trace_projection_static'] = captured.static
+            projection_key = 'projection/' + entry.state_id
+            self.artifacts[projection_key] = captured.state
+            self.states[self.current] = replace(completed_entry, artifact=projection_key, retention='retained')
+            self.projected_state = captured.decoded
 
     def dump(self, event: int, evaluation: int, timestamp: int, ports: dict[str, tuple[int, int]]) -> None:
         """将一次 VCD 采样绑定到当前状态；ports 的值为 (无符号值, 位宽)，采样不推进状态链。"""
@@ -316,6 +338,7 @@ class _TraceCapture:
             completion=CompletionEvidence(status='completed' if result['status'] == 'pass' else 'incomplete'),
             state_coverage={
                 'keep_states': self.keep_states,
+                'format': 'json' if self.projection is not None else 'kore',
                 'status': 'retained' if evaluations and coverage['retained'] == len(evaluations) else 'partial',
                 'evaluations': coverage,
                 'events_completed': result['events_completed'],
@@ -604,6 +627,30 @@ def _read_top_ports(
     return ports
 
 
+def _projected_top_ports(
+    state: DecodedState, top: str, inputs: list[Port], outputs: list[Port]
+) -> dict[str, tuple[int, int]]:
+    """复用本次求值已经提取的信号及固定端口映射，不再次读取 Kore。"""
+    from .trace.kore import bit_vector
+
+    names = {
+        f'{instance.id}/{name}': signal
+        for instance in state.instances
+        for name, signal, _ in (*instance.inputs, *instance.outputs)
+    }
+    ports = {}
+    for port in inputs + outputs:
+        name = f'{top}/{port.name}'
+        signal = names.get(name)
+        if signal is None or signal not in state.signals:
+            raise ValueError(f'必需的顶层端口缺少采样值：{name}')
+        value = bit_vector(state.signals[signal])
+        if value.width != port.width:
+            raise ValueError(f'顶层端口位宽不合法：{name}={value.width}，预期 i{port.width}')
+        ports[name] = value.unsigned, value.width
+    return ports
+
+
 def simulate(
     input_file: Path,
     *,
@@ -616,11 +663,12 @@ def simulate(
     parser: Path | None = None,
     timeout: float = 120,
     keep_states: bool = False,
+    trace_format: str = 'json',
 ) -> dict[str, Any]:
     """依次执行输入事件，在每个事件的连续求值结束后采样一次，并保存离线追踪所需身份。
 
-    同一事件内固定输入和时间，连续求值 evaluations_per_input 次；keep_states 决定
-    是否逐次归档 Kore，但不改变求值协议。工作目录和 VCD 均要求使用新路径。
+    同一事件内固定输入和时间，连续求值 evaluations_per_input 次；默认每次保存 JSON
+    动态状态，keep_states 另行控制 Kore 归档。工作目录和 VCD 均要求使用新路径。
     执行阶段捕获的错误会写入结构化结果；创建工作目录等前置错误及收尾 I/O 错误仍可能抛出。
     """
     input_file, inputs_file, output, work_dir = (
@@ -646,7 +694,10 @@ def simulate(
         'events_completed': 0,
         'simulation_calls': 0,
         'simulation_calls_attempted': 0,
-        'timings': dict.fromkeys(('compile', 'preprocess', 'setup', 'execution', 'read_ports', 'state_export'), 0.0),
+        'trace_format': trace_format,
+        'timings': dict.fromkeys(
+            ('compile', 'preprocess', 'setup', 'execution', 'read_ports', 'state_export', 'trace_capture'), 0.0
+        ),
         'error': None,
     }
     vcd: KVCD | None = None
@@ -663,7 +714,9 @@ def simulate(
             result['timings'][name] += time.perf_counter() - section_start
 
     try:
-        trace = _TraceCapture(work_dir, top_module, keep_states, evaluations_per_input)
+        if trace_format not in ('json', 'kore'):
+            raise ValueError('trace_format 必须为 json 或 kore')
+        trace = _TraceCapture(work_dir, top_module, keep_states, evaluations_per_input, trace_format)
         result['run_id'] = trace.manifest.run_id
         result['trace_manifest'] = 'trace-run.json'
         trace.publish()
@@ -734,7 +787,7 @@ def simulate(
                 trace.begin()
             timed(name, action)
         current_state = setup
-        trace.finish(current_state)
+        timed('trace_capture', partial(trace.finish, current_state))
         state_json = work_dir / 'state.json'
         _json(
             state_json,
@@ -791,12 +844,15 @@ def simulate(
                     _json(work_dir / 'states.json', archive_index)
                     result['timings']['state_export'] += time.perf_counter() - archive_start
                 # 先归档再核验终态，失败时也留下诊断所需的真实返回状态。
-                trace.finish(target, archive)
+                timed('trace_capture', partial(trace.finish, target, archive))
             result['stage'] = 'read_ports'
             assert current_state is not None
-            ports = timed(
-                'read_ports', partial(_read_top_ports, kcirct, current_state, top_module, input_ports, output_ports)
+            sample = (
+                partial(_projected_top_ports, trace.projected_state, top_module, input_ports, output_ports)
+                if trace.projected_state is not None
+                else partial(_read_top_ports, kcirct, current_state, top_module, input_ports, output_ports)
             )
+            ports = timed('read_ports', sample)
             for port in input_ports:
                 if ports[f'{top_module}/{port.name}'][0] != event['inputs'][port.name]:
                     raise ValueError(f'输入端口采样值与激励不一致：{port.name}')

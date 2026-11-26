@@ -1,35 +1,53 @@
-"""解析缓存只跳过已核验字节的重复解析；身份、预算与证据不随命中放松。"""
+"""解析缓存按校验策略复用视图；运行身份、文件版本和语义证据保持隔离。"""
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from kcirct.trace.artifacts import RunArtifacts
 from kcirct.trace.comparison import normalized_evidence
-from kcirct.trace.model import Budget, RunManifest, StopCode, TraceError
+from kcirct.trace.model import Budget, Observation, QueryRequest, RunManifest, StopCode, Target, TraceError
 from kcirct.trace.parse_cache import ParsedStateCache
+from kcirct.trace.query import _Query
+from kcirct.trace.topology import TraceTopology
 
 from .test_trace_memory import Snapshot
 from .test_trace_memory import execute as memory_query
 from .test_trace_memory import memory_run
-from .test_trace_query import execute, small_run
+from .test_trace_query import PROFILE, small_run
 from .test_trace_register import execute as register_query
 from .test_trace_register import register_run
+
+if TYPE_CHECKING:
+    from kcirct.trace.model import TraceReport
+
+
+def execute(path: Path, *, budget: Budget | None = None, verify_artifacts: bool = False) -> TraceReport:
+    """显式选择文件复验策略，其余查询条件与普通合成查询一致。"""
+    request = QueryRequest(
+        Target('signal', name='Demo/result'),
+        Observation('post_eval', state_id='state1', evaluation=1),
+        budget=budget or Budget(),
+    )
+    with RunArtifacts.open(path, budget=request.budget, verify_artifacts=verify_artifacts) as run:
+        topology = TraceTopology.from_run(run)
+        return _Query(run, request, topology, PROFILE).execute(topology.resolve(request.target))
 
 
 def test_repeated_query_avoids_parse_but_revalidates_raw_bytes(tmp_path: Path) -> None:
     """warm 命中解析次数为零，但读取计费和完整语义证据与关闭缓存时一致。"""
     path = small_run(tmp_path)
-    baseline = execute(path)
+    baseline = execute(path, verify_artifacts=True)
     cache = ParsedStateCache()
     with cache.activate():
-        cold = execute(path)
+        cold = execute(path, verify_artifacts=True)
         first = cache.statistics()
-        warm = execute(path)
+        warm = execute(path, verify_artifacts=True)
         second = cache.statistics()
     assert normalized_evidence(baseline) == normalized_evidence(cold) == normalized_evidence(warm)
     assert first['parse_calls'] > 0
@@ -70,10 +88,10 @@ def test_original_state_tampering_is_rejected_before_cache_use(tmp_path: Path) -
     path = small_run(tmp_path)
     cache = ParsedStateCache()
     with cache.activate():
-        execute(path)
+        execute(path, verify_artifacts=True)
         state = path.parent / 'state1.kore'
         state.write_text(state.read_text() + '\n')
-        report = execute(path)
+        report = execute(path, verify_artifacts=True)
     assert report.status.query == 'rejected'
     assert any(frontier.reason.code == StopCode.HASH_MISMATCH for frontier in report.frontier)
 
@@ -92,10 +110,10 @@ def test_warm_cache_obeys_current_read_and_ast_budgets(tmp_path: Path, budget: B
     path = small_run(tmp_path)
     cache = ParsedStateCache()
     with cache.activate():
-        execute(path)
+        execute(path, verify_artifacts=True)
         before = cache.statistics()
         with pytest.raises(TraceError) as caught:
-            execute(path, budget=budget)
+            execute(path, budget=budget, verify_artifacts=True)
         after = cache.statistics()
     assert caught.value.code == code
     if code != StopCode.STATE_BYTES_BUDGET:  # 小到 manifest 都无法读取时不进入状态 worker。
@@ -171,8 +189,6 @@ def test_activation_is_scoped_and_statistics_are_json(tmp_path: Path) -> None:
 
 def test_same_value_memory_write_survives_warm_parse_cache(tmp_path: Path) -> None:
     """内存同值写的写口、控制与旧值历史在 warm 缓存后仍保留。"""
-    from kcirct.trace.model import Target
-
     path = memory_run(tmp_path, [Snapshot(memory={1: 0}, clock=1, address=1, data=0)])
     target = Target('memory_cell', name='Demo/store', address='1')
     baseline = memory_query(path, target=target)
@@ -197,3 +213,32 @@ def test_warm_cache_does_not_bypass_expired_deadline(tmp_path: Path) -> None:
                 run.read_state(run.setup_id)
             assert caught.value.code == StopCode.TIME_BUDGET
             assert cache.statistics()['hits'] == before['hits']
+
+
+def test_default_warm_cache_skips_content_reread(tmp_path: Path) -> None:
+    """默认信任记录身份，warm 命中不再读取字节但仍得到相同依赖。"""
+    path = small_run(tmp_path)
+    cache = ParsedStateCache()
+    with cache.activate():
+        cold = execute(path)
+        first = cache.statistics()
+        warm = execute(path)
+        second = cache.statistics()
+    assert normalized_evidence(cold) == normalized_evidence(warm)
+    assert second['parse_calls'] == first['parse_calls']
+    assert second['read_bytes'] == first['read_bytes']
+    assert second['load_seconds'] == first['load_seconds']
+    assert second['hits'] > first['hits']
+
+
+def test_verification_policy_has_distinct_cache_namespace(tmp_path: Path) -> None:
+    """未复验条目不能被显式复验查询直接升级为 verified 命中。"""
+    path = small_run(tmp_path)
+    cache = ParsedStateCache()
+    with cache.activate():
+        execute(path)
+        before = cache.statistics()
+        execute(path, verify_artifacts=True)
+        after = cache.statistics()
+    assert after['parse_calls'] == 2 * before['parse_calls']
+    assert after['hits'] == 0

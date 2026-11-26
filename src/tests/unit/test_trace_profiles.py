@@ -55,3 +55,15 @@ def test_additional_build_cannot_override_explicit_conflict(tmp_path: Path, monk
     with RunArtifacts.open(path) as run, pytest.raises(TraceError) as caught:
         bind_semantics(run)
     assert caught.value.code == StopCode.IDENTITY_MISMATCH
+
+
+@pytest.mark.parametrize('verify', [False, True])
+def test_profile_reports_actual_content_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify: bool
+) -> None:
+    """默认绑定声明身份，显式内容复验通过后才报告 verified。"""
+    path = small_run(tmp_path)
+    _test_profile_bundle(path, monkeypatch)
+    with RunArtifacts.open(path, verify_artifacts=verify) as run:
+        profile = bind_semantics(run)
+        assert profile.binding == ('source_and_definition_verified' if verify else 'source_and_definition_recorded')

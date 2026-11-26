@@ -109,7 +109,7 @@ def test_location_aliases_block_arguments_and_complete_structure() -> None:
 def test_binding_resolves_from_its_own_json_and_has_exact_region(tmp_path: Path) -> None:
     """验证绑定路径相对自身 JSON 解析，真实源文件哈希与精确源码范围均被保留。"""
     manifest, carrier, source = _fixture(tmp_path)
-    with RunArtifacts.open(manifest) as run:
+    with RunArtifacts.open(manifest, verify_artifacts=True) as run:
         index = bind_sources(run, carrier)
         (location,) = index.locations('Demo', '%0', operation_name='comb.add')
         assert not index.issues
@@ -215,7 +215,7 @@ def test_changed_source_file_never_uses_current_same_name(tmp_path: Path) -> Non
     """验证绑定后源文件内容变化会触发哈希错误并降级，不使用当前同名文件冒充原源码。"""
     manifest, carrier, source = _fixture(tmp_path)
     source.write_text(source.read_text().replace('a + a', 'a - a'))
-    with RunArtifacts.open(manifest) as run:
+    with RunArtifacts.open(manifest, verify_artifacts=True) as run:
         index = bind_sources(run, carrier)
     (location,) = index.locations('Demo', '%0')
     assert location.precision == 'mapping_mismatch'

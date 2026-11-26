@@ -87,7 +87,7 @@ def _verify_build_record(run: RunArtifacts, hashes: dict[str, str]) -> None:
 
 
 def bind_semantics(run: RunArtifacts) -> SemanticsProfile:
-    """同时核对源码内容、规则集身份与原始构建关联，未知来源明确止步。"""
+    """按声明身份匹配规则集，显式请求时另行核验原始内容。"""
     hashes = run.manifest.identities.get('semantics_hashes')
     if (
         not isinstance(hashes, dict)
@@ -125,7 +125,8 @@ def bind_semantics(run: RunArtifacts) -> SemanticsProfile:
                 '编译定义未登记且缺少构建来源记录，请用当前 kdist 重新构建 circt-semantics.llvm',
             )
         run.verify_artifact('definition/definition.kore')
-        return SemanticsProfile(digest, definition, preset, 'source_and_definition_verified')
+        binding = 'source_and_definition_verified' if run.verify_artifacts else 'source_and_definition_recorded'
+        return SemanticsProfile(digest, definition, preset, binding)
     # 早期运行只留下原构建清单。只接受两份独立原记录的一致关联，并明确字节缺口。
     if preset:
         raise TraceError(StopCode.UNSUPPORTED_SEMANTICS, '当前运行缺少编译定义，不能从安装包推断规则来源')
@@ -150,8 +151,8 @@ def bind_semantics(run: RunArtifacts) -> SemanticsProfile:
         digest,
         definition,
         preset,
-        'source_verified_definition_recorded',
-        ('历史 compiled definition 原字节缺失；解释绑定已核验源码和原构建记录，未声称编译工件已核验。',),
+        'source_verified_definition_recorded' if run.verify_artifacts else 'source_recorded_definition_build_recorded',
+        ('历史 compiled definition 原字节缺失；解释采用原构建记录中的定义身份。',),
     )
 
 

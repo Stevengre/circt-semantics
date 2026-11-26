@@ -71,6 +71,22 @@ def test_targets_cli_matches_public_python_facade(tmp_path: Path) -> None:
     assert document['targets'] == list(public.list_targets())
 
 
+def test_convert_cli_keeps_targets_and_rejects_existing_output(tmp_path: Path) -> None:
+    """公开转换命令保持目标身份，显式核验可用且不会覆盖已有转换目录。"""
+    manifest = small_run(tmp_path / 'original')
+    output = tmp_path / 'converted'
+    result = _run('trace', 'convert', '--run', manifest, '--output', output, '--verify-artifacts')
+    assert result.returncode == 0, result.stderr
+    document = json.loads(result.stdout)
+    assert document['artifact_verification'] == 'once'
+    converted = Path(document['trace_manifest'])
+    assert TraceRun.open(converted, verify_artifacts=True).list_targets() == TraceRun.open(manifest).list_targets()
+    original_bytes = converted.read_bytes()
+    rejected = _run('trace', 'convert', '--run', manifest, '--output', output)
+    assert rejected.returncode != 0
+    assert converted.read_bytes() == original_bytes
+
+
 def test_query_partial_exit_code_and_report_match_python_facade(tmp_path: Path) -> None:
     """验证部分查询返回退出码 3，且报告状态、请求及语义停止边界与 Python 门面一致。"""
     manifest = small_run(tmp_path / 'run')

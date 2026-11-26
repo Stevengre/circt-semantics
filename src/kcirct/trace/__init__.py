@@ -38,10 +38,10 @@ def _digest(path: Path) -> str:
     return value.hexdigest()
 
 
-def load_relocations(path: Path | str) -> dict[str, Path]:
+def load_relocations(path: Path | str, *, verify_artifacts: bool = False) -> dict[str, Path]:
     """读取并校验显式重定位文档，返回声明路径到本地副本的映射。
 
-    副本路径相对于重定位 JSON 解析；逐项核对文件哈希并拒绝重复声明路径。
+    副本路径相对于重定位 JSON 解析；拒绝重复声明路径，显式启用时核对副本哈希。
     """
     carrier = Path(path).absolute()
     try:
@@ -65,7 +65,7 @@ def load_relocations(path: Path | str) -> dict[str, Path]:
         ):
             raise TraceError(StopCode.INVALID_INPUT, 'relocations 条目缺少路径或哈希')
         copied = (carrier.parent / entry['copied_path']).resolve()
-        if not copied.is_file() or _digest(copied) != entry['sha256']:
+        if not copied.is_file() or (verify_artifacts and _digest(copied) != entry['sha256']):
             raise TraceError(StopCode.HASH_MISMATCH, '重定位副本缺失或哈希不一致', path=str(copied))
         if entry['declared_path'] in result:
             raise TraceError(StopCode.DUPLICATE_IDENTITY, 'relocations 包含重复声明路径')
@@ -87,12 +87,14 @@ class TraceRun:
         run_id: str,
         manifest_sha256: str,
         relocations: dict[str, Path],
+        verify_artifacts: bool = False,
     ) -> None:
         """保存运行路径、运行 ID 和 manifest 哈希，并复制重定位映射以固定门面配置。"""
         self.path = path
         self.run_id = run_id
         self.manifest_sha256 = manifest_sha256
         self.relocations = dict(relocations)
+        self.verify_artifacts = verify_artifacts
 
     @classmethod
     def open(
@@ -102,23 +104,33 @@ class TraceRun:
         relocations: dict[str, Path] | Path | str | None = None,
         normalization_output: Path | str | None = None,
         budget: Budget | None = None,
+        verify_artifacts: bool = False,
     ) -> TraceRun:
         """打开并校验运行工件，记录运行身份后关闭此次读取会话。
 
         接受直接传入的重定位映射或重定位 JSON；旧格式的规范化输出交由 RunArtifacts 处理。
         返回的门面不持有打开的读取器，后续每个操作分别使用自己的读取预算。
+        默认信任采集内容；verify_artifacts=True 对本次操作使用的工件进行一次内容复验。
         """
-        mapping = load_relocations(relocations) if isinstance(relocations, (str, Path)) else dict(relocations or {})
+        mapping = (
+            load_relocations(relocations, verify_artifacts=verify_artifacts)
+            if isinstance(relocations, (str, Path))
+            else dict(relocations or {})
+        )
         normalized = Path(normalization_output).absolute() if normalization_output is not None else None
-        with RunArtifacts.open(path, budget=budget, relocations=mapping, normalization_output=normalized) as run:
-            return cls(run.path, run.manifest.run_id, run.manifest_sha256, mapping)
+        with RunArtifacts.open(
+            path, budget=budget, relocations=mapping, normalization_output=normalized, verify_artifacts=verify_artifacts
+        ) as run:
+            return cls(run.path, run.manifest.run_id, run.manifest_sha256, mapping, verify_artifacts)
 
     def _open(self, budget: Budget | None = None) -> RunArtifacts:
         """为一次操作创建独立读取器，并确认运行 ID 与 manifest 字节未自首次打开后改变。
 
         身份不符时先关闭新读取器再报错；成功返回的读取器由调用方负责关闭。
         """
-        run = RunArtifacts.open(self.path, budget=budget, relocations=self.relocations)
+        run = RunArtifacts.open(
+            self.path, budget=budget, relocations=self.relocations, verify_artifacts=self.verify_artifacts
+        )
         if run.manifest.run_id != self.run_id or run.manifest_sha256 != self.manifest_sha256:
             run.close()
             raise TraceError(StopCode.IDENTITY_MISMATCH, '运行 manifest 自公共门面打开后发生变化')
@@ -136,7 +148,7 @@ class TraceRun:
             path = self.relocations.get(reference.path, path)
         if not path.is_file():
             raise TraceError(StopCode.MISSING_ARTIFACT, '引用文件不存在', path=str(path))
-        if reference.sha256 is not None and _digest(path) != reference.sha256:
+        if self.verify_artifacts and reference.sha256 is not None and _digest(path) != reference.sha256:
             raise TraceError(StopCode.HASH_MISMATCH, '引用文件哈希不一致', path=str(path))
         return path
 
@@ -162,7 +174,7 @@ class TraceRun:
         """
         with self._open(request.budget) as run:
             topology = TraceTopology.from_run(run)
-            report = _query(run, request, check=check, check_carrier=check_carrier)
+            report = _query(run, request, check=check, check_carrier=check_carrier, topology=topology)
             sources = bind_sources(run, source_binding) if source_binding is not None else None
             if output is not None:
                 return write_report(

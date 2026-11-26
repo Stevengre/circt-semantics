@@ -165,7 +165,7 @@ def test_relocated_session_and_tampered_state(tmp_path: Path) -> None:
     original.mkdir()
     path = small_run(original / 'run')
     with InvestigationSession.create(
-        TraceRun.open(path), _request(), original / 'session.json', actor='test'
+        TraceRun.open(path, verify_artifacts=True), _request(), original / 'session.json', actor='test'
     ) as session:
         full = _finish(session)
     moved = tmp_path / 'moved'
@@ -298,22 +298,45 @@ def test_time_failure_rolls_back_graph_and_charges_elapsed(tmp_path: Path, monke
 
 
 @pytest.mark.usefixtures('synthetic_profile')
-def test_live_revisit_revalidates_state_and_resume_respects_combined_budget(tmp_path: Path) -> None:
-    """纯重访也重验状态，恢复多个查询不能给每个查询重复分配动作读取预算。"""
+def test_live_revisit_uses_snapshot_and_resume_respects_combined_budget(tmp_path: Path) -> None:
+    """纯重访不重扫状态；恢复仍按同一动作预算重新打开多个查询。"""
     path = small_run(tmp_path / 'run')
     journal = tmp_path / 'session.json'
-    with InvestigationSession.create(TraceRun.open(path), _request(), journal, actor='test') as session:
+    with InvestigationSession.create(
+        TraceRun.open(path, verify_artifacts=True), _request(), journal, actor='test'
+    ) as session:
         session.query(_request(), actor='test')
+        before = normalized_evidence(session.report('q1'))
         (path.parent / 'state1.kore').write_text('changed')
-        with pytest.raises(TraceError) as caught:
-            session.revisit('q1', actor='test')
-        assert caught.value.code == StopCode.HASH_MISMATCH
-    # Restore original fixture bytes; the failed revisit remains charged.
+        assert normalized_evidence(session.revisit('q1', actor='test')) == before
+        assert session.document['journal'][-1]['cost']['verification_bytes'] == 0
+    with pytest.raises(TraceError) as changed:
+        InvestigationSession.resume(journal, actor='changed')
+    assert changed.value.code == StopCode.HASH_MISMATCH
+    # 恢复原始工件；失败 resume 保留在日志并计入预算。
     small_run(path.parent)
     with pytest.raises(TraceError) as caught:
         InvestigationSession.resume(journal, actor='test', budget=Budget(max_read_bytes=100))
     assert caught.value.code == StopCode.READ_BYTES_BUDGET
     assert json.loads(journal.read_text())['journal'][-1]['cost']['read_bytes'] > 0
+
+
+@pytest.mark.usefixtures('synthetic_profile')
+@pytest.mark.parametrize('verify_artifacts', [False, True])
+def test_resume_preserves_recorded_verification_policy(tmp_path: Path, verify_artifacts: bool) -> None:
+    """恢复沿用原策略；不同策略会改变证据审计，必须新建会话而非改写重放含义。"""
+    path = small_run(tmp_path / 'run')
+    journal = tmp_path / 'session.json'
+    with InvestigationSession.create(
+        TraceRun.open(path, verify_artifacts=verify_artifacts), _request(), journal, actor='test'
+    ):
+        pass
+    with pytest.raises(TraceError) as caught:
+        InvestigationSession.resume(journal, actor='test', verify_artifacts=not verify_artifacts)
+    assert caught.value.code == StopCode.INVALID_INPUT
+    with InvestigationSession.resume(journal, actor='test') as resumed:
+        assert resumed.verify_artifacts is verify_artifacts
+        assert resumed.report().scope['audit']['artifact_verification'] == ('once' if verify_artifacts else 'none')
 
 
 @pytest.mark.usefixtures('synthetic_profile')
@@ -401,7 +424,7 @@ def test_query_node_limit_and_failed_expansion_rollback(tmp_path: Path) -> None:
             session.expand(initial.nodes[0].id, actor='test')
         assert caught.value.code == StopCode.NODE_BUDGET
         assert normalized_evidence(session.report()) == normalized_evidence(initial)
-        assert session.document['journal'][-1]['cost']['verification_bytes'] > 0
+        assert session.document['journal'][-1]['cost']['verification_bytes'] == 0
 
 
 @pytest.mark.usefixtures('synthetic_profile')

@@ -182,7 +182,7 @@ def test_locate_uses_explicit_event_evaluation_and_exact_time(tmp_path: Path) ->
 def test_modified_or_missing_material_cannot_reuse_cached_evidence(tmp_path: Path, corruption: str) -> None:
     """验证状态、索引或 manifest 缺失/变更后，即使已有缓存也必须拒绝复用证据。"""
     path, _, _ = _bundle(tmp_path / 'run')
-    with RunArtifacts.open(path) as run:
+    with RunArtifacts.open(path, verify_artifacts=True) as run:
         run.read_state('e0v1')
         state = path.parent / 'state-1.kore.gz'
         if corruption == 'missing':
@@ -207,10 +207,12 @@ def test_explicit_relocation_keeps_original_hash_binding(tmp_path: Path) -> None
     moved = tmp_path / 'moved-state.gz'
     original = path.parent / 'state-2.kore.gz'
     original.rename(moved)
-    with RunArtifacts.open(path, relocations={'state-2.kore.gz': moved}) as run:
+    with RunArtifacts.open(path, relocations={'state-2.kore.gz': moved}, verify_artifacts=True) as run:
         assert bit_vector(run.read_state('e0v2').signals['Demo/%r']).unsigned == 2
     moved.write_bytes(b'new content')
-    with RunArtifacts.open(path, relocations={'state-2.kore.gz': moved}) as run, pytest.raises(TraceError) as error:
+    with RunArtifacts.open(path, relocations={'state-2.kore.gz': moved}, verify_artifacts=True) as run, pytest.raises(
+        TraceError
+    ) as error:
         run.read_state('e0v2')
     assert error.value.code == StopCode.HASH_MISMATCH
 
@@ -371,8 +373,29 @@ def test_same_claimed_raw_hash_does_not_bypass_different_gzip_validation(tmp_pat
     false_artifacts = {**manifest.artifacts, 'state-2': replace(second, uncompressed_sha256=first.uncompressed_sha256)}
     records[2] = replace(second_entry, content_sha256=first.uncompressed_sha256)
     _publish(path.parent, replace(manifest, artifacts=false_artifacts), records)
-    with RunArtifacts.open(path) as run:
+    with RunArtifacts.open(path, verify_artifacts=True) as run:
         run.read_state('e0v1')
+        with pytest.raises(TraceError) as error:
+            run.read_state('e0v2')
+        assert error.value.code == StopCode.HASH_MISMATCH
+
+
+@pytest.mark.parametrize('prior_verification', ['state_decode', 'compressed_only'])
+def test_same_gzip_artifact_does_not_bypass_conflicting_raw_identity(tmp_path: Path, prior_verification: str) -> None:
+    """同一 gzip 已核验也不能替另一项错误 rawSHA 背书；仅核验压缩字节尤其不足。"""
+    path, manifest, records = _bundle(tmp_path / 'run')
+    first = manifest.artifacts['state-1']
+    second_entry = records[2]
+    assert isinstance(second_entry, StateIndexEntry)
+    false_raw_hash = '0' * 64
+    alias = replace(first, path='./' + first.path, uncompressed_sha256=false_raw_hash)
+    records[2] = replace(second_entry, content_sha256=false_raw_hash)
+    _publish(path.parent, replace(manifest, artifacts={**manifest.artifacts, 'state-2': alias}), records)
+    with RunArtifacts.open(path, verify_artifacts=True) as run:
+        if prior_verification == 'state_decode':
+            run.read_state('e0v1')
+        else:
+            run.resolve(first)
         with pytest.raises(TraceError) as error:
             run.read_state('e0v2')
         assert error.value.code == StopCode.HASH_MISMATCH

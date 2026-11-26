@@ -1,4 +1,4 @@
-"""显式启用的进程内解析缓存；命中仍须读取并核验原始状态，绝不保存 pickle。"""
+"""显式启用的进程内解析缓存；内容核验策略与运行身份一同隔离条目。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
+from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,8 +26,9 @@ if TYPE_CHECKING:
 _ACTIVE: ContextVar[ParsedStateCache | None] = ContextVar('kcirct_trace_parse_cache', default=None)
 
 
+@lru_cache(maxsize=1)
 def analyzer_identity() -> str:
-    """逐次绑定实际解释器源码与依赖版本，源码更改后不能复用旧 namespace。"""
+    """每个进程固定一次加载实现的源码与依赖身份；重载实现时须清空缓存。"""
     directory = Path(__file__).parent
     sources = {
         name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
@@ -41,15 +43,20 @@ def analyzer_identity() -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def configure_reader(reader: KoreReader, manifest: RunManifest, manifest_sha256: str) -> None:
+def configure_reader(
+    reader: KoreReader, manifest: RunManifest, manifest_sha256: str, *, run_path: Path | None = None
+) -> None:
     """将当前显式缓存绑定到当前 manifest/profile；没有激活时保留旧读取行为。"""
     cache = _ACTIVE.get()
     if cache is None:
         return
     identity = {
         'manifest_sha256': manifest_sha256,
+        'run_id': manifest.run_id,
+        'run_path': str(run_path.resolve()) if run_path is not None else None,
         'identities': manifest.identities,
         'analyzer_sha256': analyzer_identity(),
+        'verify_artifacts': reader.verify_artifacts,
     }
     reader.parse_cache = cache
     reader.cache_namespace = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

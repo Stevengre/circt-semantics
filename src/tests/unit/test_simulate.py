@@ -142,6 +142,7 @@ def test_each_event_is_evaluated_twice_then_dumped_once(tmp_path: Path, monkeypa
         definition_dir=definition,
         parser=parser,
         keep_states=True,
+        trace_format='kore',
     )
     assert result['status'] == 'pass', result
     assert calls == [(0, [(0, 1), (7, 8)]), (1, [(0, 1), (7, 8)]), (2, [(1, 1), (19, 8)]), (3, [(1, 1), (19, 8)])]
@@ -176,6 +177,7 @@ def test_missing_required_output_fails_instead_of_silently_skipping(
         work_dir=tmp_path / 'run',
         definition_dir=definition,
         parser=parser,
+        trace_format='kore',
     )
     assert result['status'] == 'execution_error'
     assert result['stage'] == 'read_ports'
@@ -198,6 +200,7 @@ def test_timeout_preserves_last_completed_evaluation_and_inputs(
         definition_dir=definition,
         parser=parser,
         keep_states=True,
+        trace_format='kore',
     )
     assert result['status'] == 'timeout'
     assert result['events_completed'] == 0
@@ -224,7 +227,12 @@ def test_invalid_input_leaves_result_and_existing_vcd_unchanged(tmp_path: Path) 
     output = tmp_path / 'wave.vcd'
     output.write_text('existing evidence')
     result = simulator.simulate(
-        _design(tmp_path), top_module='Demo', inputs_file=_stimulus(tmp_path), output=output, work_dir=tmp_path / 'run'
+        _design(tmp_path),
+        top_module='Demo',
+        inputs_file=_stimulus(tmp_path),
+        output=output,
+        work_dir=tmp_path / 'run',
+        trace_format='kore',
     )
     assert result['status'] == 'execution_error'
     assert result['stage'] == 'validation'
@@ -240,6 +248,7 @@ def test_existing_work_directory_is_not_reused(tmp_path: Path) -> None:
             inputs_file=_stimulus(tmp_path),
             output=tmp_path / 'wave.vcd',
             work_dir=tmp_path,
+            trace_format='kore',
         )
 
 
@@ -315,6 +324,7 @@ def test_trace_index_binds_real_state_positions_and_retention(
         definition_dir=definition,
         parser=parser,
         keep_states=keep_states,
+        trace_format='kore',
     )
     assert result['status'] == 'pass'
     manifest, states, dumps = _trace_index(work)
@@ -369,6 +379,7 @@ def test_failed_terminal_check_is_archived_without_completion(tmp_path: Path, mo
         definition_dir=definition,
         parser=parser,
         keep_states=True,
+        trace_format='kore',
     )
     assert result['status'] == 'execution_error'
     manifest, states, dumps = _trace_index(work)
@@ -396,6 +407,7 @@ def test_timeout_binds_last_state_to_previous_successful_evaluation(
         definition_dir=definition,
         parser=parser,
         keep_states=keep_states,
+        trace_format='kore',
     )
     assert result['status'] == 'timeout'
     manifest, states, dumps = _trace_index(work)
@@ -429,6 +441,7 @@ def test_run_identity_is_unique_and_capture_does_not_change_evaluation_calls(
             definition_dir=definition,
             parser=parser,
             keep_states=keep,
+            trace_format='kore',
         )
         for index, keep in enumerate((False, True))
     ]
@@ -465,6 +478,7 @@ def test_interrupted_manifest_publication_never_publishes_false_completion(
         work_dir=work,
         definition_dir=definition,
         parser=parser,
+        trace_format='kore',
     )
     assert result['status'] == 'execution_error'
     assert result['stage'] == 'trace_export'
@@ -474,7 +488,7 @@ def test_interrupted_manifest_publication_never_publishes_false_completion(
     assert hashlib.sha256((work / manifest.state_index.path).read_bytes()).hexdigest() != manifest.state_index.sha256
 
 
-def test_default_capture_publishes_index_with_linear_total_bytes(
+def test_legacy_capture_publishes_index_with_linear_total_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证默认采集只在少量发布点写完整索引，避免逐次求值重写历史造成平方级写入量。"""
@@ -499,6 +513,7 @@ def test_default_capture_publishes_index_with_linear_total_bytes(
         work_dir=work,
         definition_dir=definition,
         parser=parser,
+        trace_format='kore',
     )
     assert result['status'] == 'pass'
     # 多次求值不能反复重写完整历史，使默认采集成本变成事件数的平方。

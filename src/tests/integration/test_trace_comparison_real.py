@@ -93,8 +93,13 @@ def test_real_equal_outputs_preserve_control_selection_difference(tmp_path: Path
         request = PairRequest(query, query, mappings)
         (tmp_path / f'request-{event}.json').write_text(request.to_json())
         carrier = tmp_path / f'pair-{event}.json'
+        verify = bool(event)
         report = compare_runs(
-            TraceRun.open(paths[0]), request, right=TraceRun.open(paths[1]), contract=contract, carrier=carrier
+            TraceRun.open(paths[0], verify_artifacts=verify),
+            request,
+            right=TraceRun.open(paths[1], verify_artifacts=verify),
+            contract=contract,
+            carrier=carrier,
         )
         carrier.write_text(report.to_json())
         assert (carrier.parent / report.left_run.path).resolve() == paths[0].resolve()
@@ -104,7 +109,10 @@ def test_real_equal_outputs_preserve_control_selection_difference(tmp_path: Path
         assert not report.unmatched
         assert not report.left.frontier
         assert report.right is not None and not report.right.frontier
+        expected_binding = 'source_and_definition_verified' if verify else 'source_and_definition_recorded'
+        assert report.verified['profile']['status'] == expected_binding
         for side in (report.left, report.right):
+            assert side.scope['semantics_binding'] == expected_binding
             root = next(node for node in side.nodes if node.id == side.scope['root_node'])
             assert root.value is not None and root.value.unsigned == expected
         assert any(item.kind == 'control_selection' and item.pair.mapping == 'selected' for item in report.differences)

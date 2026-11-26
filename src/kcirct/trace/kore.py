@@ -9,7 +9,9 @@ import multiprocessing
 import pickle
 import sys
 import time
+import zlib
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -297,37 +299,37 @@ class DecodedState:
     ast_depth: int
     view_bytes: int
 
-    @property
+    @cached_property
     def signals(self) -> dict[str, Term]:
         """读取当前状态的信号值映射，值仍为可进一步解码的 Term。"""
         return string_map(self.cells['signals'])
 
-    @property
+    @cached_property
     def history(self) -> dict[str, Term]:
         """读取当前配置保存的前次信号视图；其真实性仍需与实际前驱核对。"""
         return string_map(self.cells['history'])
 
-    @property
+    @cached_property
     def connection(self) -> dict[str, Term]:
         """读取信号到驱动操作或别名的连接映射。"""
         return string_map(self.cells['connection'])
 
-    @property
+    @cached_property
     def register(self) -> dict[str, Term]:
         """读取需从 history 取值的端口登记，包括 firreg 位宽与 firmem 读写延迟。"""
         return string_map(self.cells['register'])
 
-    @property
+    @cached_property
     def register_proc(self) -> dict[str, Term]:
         """读取 firmem 延迟读端口的 enable、address 和 mode 管线状态。"""
         return string_map(self.cells['register-proc'])
 
-    @property
+    @cached_property
     def procedures(self) -> tuple[Term, ...]:
         """按原始 List 顺序返回过程定义。"""
         return list_items(self.cells['procedures'])
 
-    @property
+    @cached_property
     def instances(self) -> tuple[Instance, ...]:
         """按已知 cell 布局解码实例、模块名及输入输出端口绑定。"""
         return _instances(self.cells['hw-instances'])
@@ -492,10 +494,18 @@ def _decode(text: str, budget: Budget) -> tuple[tuple[_Node, ...], dict[str, Any
     cells = {name: Term(arena, index) for name, index in roots.items()}
     # 校验所有必要 Map，包括嵌套 memory Map 与 operation 属性 Map。
     fingerprints = {name: canonical_digest(term) for name, term in cells.items()}
+    materialized_bytes = 0
     for name in ('connection', 'register', 'register-proc', 'signals', 'history'):
-        string_map(cells[name])
-    list_items(cells['procedures'])
-    _instances(cells['hw-instances'])
+        mapping = string_map(cells[name])
+        materialized_bytes += sys.getsizeof(mapping) + sum(
+            sys.getsizeof(key) + sys.getsizeof(value) for key, value in mapping.items()
+        )
+    procedures = list_items(cells['procedures'])
+    materialized_bytes += sys.getsizeof(procedures) + sum(sys.getsizeof(value) for value in procedures)
+    instances = _instances(cells['hw-instances'])
+    materialized_bytes += sys.getsizeof(instances) + sum(
+        1024 + 256 * (len(instance.inputs) + len(instance.outputs)) for instance in instances
+    )
     pending = [name for name in ('prog', 'setup', 'cmd') if cells[name].symbol != 'dotk' or cells[name].args]
     if cells['currents'].symbol != "Lbl'Stop'CurrentInfoCellMap" or cells['currents'].args:
         pending.append('currents')
@@ -505,6 +515,7 @@ def _decode(text: str, budget: Budget) -> tuple[tuple[_Node, ...], dict[str, Any
         'pending': pending,
         'ast_nodes': ast_nodes,
         'ast_depth': depth,
+        'materialized_bytes': materialized_bytes,
     }
 
 
@@ -616,7 +627,7 @@ def _worker(connection: Connection, budget: Budget, counter: Any) -> None:
                 parse_started = None
                 # 不发送整份 AST 或递归 pickle；每批传输后主进程重新检查截止时间。
                 # 保守计算解码视图的 Python 对象成本，含 arena/根/指纹的容器开销。
-                view_bytes = 16_384 + 8 * len(arena)
+                view_bytes = 16_384 + 8 * len(arena) + metadata['materialized_bytes']
                 offset = 0
                 while offset < len(arena):
                     stop = min(offset + 128, len(arena))
@@ -653,7 +664,10 @@ def _worker(connection: Connection, budget: Budget, counter: Any) -> None:
                 _send_error(connection, error)
             except FileNotFoundError:
                 _send_error(connection, TraceError(StopCode.MISSING_ARTIFACT, 'Kore 工件不存在', path=path))
-            except (ValueError, OSError, EOFError, RecursionError) as error:
+            except (gzip.BadGzipFile, zlib.error, EOFError) as error:
+                code = StopCode.HASH_MISMATCH if expected_artifact or expected_content else StopCode.INVALID_INPUT
+                _send_error(connection, TraceError(code, '压缩 Kore 工件损坏', error=str(error), path=path))
+            except (ValueError, OSError, RecursionError) as error:
                 _send_error(
                     connection, TraceError(StopCode.INVALID_INPUT, 'Kore 工件无法解析', error=str(error), path=path)
                 )
@@ -666,9 +680,12 @@ def _worker(connection: Connection, budget: Budget, counter: Any) -> None:
 class KoreReader:
     """一个查询的读取预算与 worker；失败读取也消耗预算，调用方自行保存 frontier。"""
 
-    def __init__(self, budget: Budget | None = None, *, deadline: float | None = None) -> None:
+    def __init__(
+        self, budget: Budget | None = None, *, deadline: float | None = None, verify_artifacts: bool = True
+    ) -> None:
         """建立单次查询的累计预算与截止时间，解析 worker 延迟到首次读取时启动。"""
         self.budget = budget or Budget()
+        self.verify_artifacts = verify_artifacts
         self.started_at = time.monotonic()
         self.deadline = min(
             deadline if deadline is not None else float('inf'), self.started_at + self.budget.max_seconds
@@ -733,13 +750,16 @@ class KoreReader:
         compression: str | None = None,
         artifact_sha256: str | None = None,
         uncompressed_sha256: str | None = None,
+        already_verified: bool = False,
     ) -> DecodedState:
         """在查询预算内读取一个状态，可同时校验工件与解压内容的预期哈希。
 
         主进程分帧接收视图并持续检查截止时间，超时会终止 worker；
         成功与失败都累计实际解压字节，已提交的读取也消耗状态次数预算。
+        already_verified 仅由持有同一文件版本核验结果的调用者设置，不改变缓存策略身份。
         """
         before = self.read_bytes
+        verify_content = self.verify_artifacts and not already_verified
         if time.monotonic() >= self.deadline:
             raise TraceError(StopCode.TIME_BUDGET, '查询读取时间预算已耗尽', read_bytes=0)
         if self.states_read >= self.budget.max_states:
@@ -754,14 +774,32 @@ class KoreReader:
         content_identity = uncompressed_sha256 or (artifact_sha256 if compression == 'none' else None)
         enabled = cache is not None and self.cache_namespace is not None and artifact_sha256 and content_identity
         candidate = None
+        namespace = self.cache_namespace
         if enabled:
             assert cache is not None and self.cache_namespace is not None
             assert artifact_sha256 is not None and content_identity is not None
-            candidate = cache.lookup(
-                self.cache_namespace, artifact_sha256, content_identity, self.budget.max_cache_bytes
-            )
+            # 文件代次隔离普通覆盖；内容复验关闭时，缓存命中直接复用内存视图。
+            try:
+                stat = path.stat()
+            except OSError as error:
+                raise TraceError(StopCode.MISSING_ARTIFACT, '找不到状态文件', path=str(path)) from error
+            stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            namespace = f'{self.cache_namespace}:{self.verify_artifacts}:{path.resolve()}:{stamp}'
+            candidate = cache.lookup(namespace, artifact_sha256, content_identity, self.budget.max_cache_bytes)
             if candidate is None:
                 self.cache_misses += 1
+            elif not verify_content:
+                if candidate.read_bytes > self.budget.max_state_bytes:
+                    raise TraceError(StopCode.STATE_BYTES_BUDGET, '缓存状态超过当前单状态字节上限')
+                if candidate.ast_nodes > self.budget.max_ast_nodes:
+                    raise TraceError(StopCode.AST_NODES_BUDGET, '缓存状态的 AST 节点数超过当前预算')
+                if candidate.ast_depth > self.budget.max_ast_depth:
+                    raise TraceError(StopCode.AST_DEPTH_BUDGET, '缓存状态的 AST 深度超过当前预算')
+                self.states_read += 1
+                self.cache_hits += 1
+                cache.metrics['hits'] += 1
+                cache.metrics['reads'] += 1
+                return candidate
         self._start()
         assert self._connection is not None and self._process is not None
         connection = self._connection
@@ -775,8 +813,8 @@ class KoreReader:
                     str(path),
                     compression,
                     self.budget.max_read_bytes - before,
-                    artifact_sha256,
-                    uncompressed_sha256,
+                    artifact_sha256 if verify_content else None,
+                    uncompressed_sha256 if verify_content else None,
                     candidate is not None,
                 )
             )
@@ -844,8 +882,8 @@ class KoreReader:
                     view_bytes=metadata['view_bytes'],
                 )
                 if enabled:
-                    assert cache is not None and self.cache_namespace is not None
-                    cache.remember(self.cache_namespace, decoded, self.budget.max_cache_bytes)
+                    assert cache is not None and namespace is not None
+                    cache.remember(namespace, decoded, self.budget.max_cache_bytes)
                 succeeded = True
                 return decoded
         except (EOFError, BrokenPipeError) as error:

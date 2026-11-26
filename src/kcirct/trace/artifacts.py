@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from .kore import DecodedState
     from .model import Budget, Observation
+    from .projection import ProjectionReader
 
 _BLOCK = 64 * 1024
 _TIME_UNITS = {'s': 10**15, 'ms': 10**12, 'us': 10**9, 'ns': 10**6, 'ps': 10**3, 'fs': 1}
@@ -87,12 +88,21 @@ class RunArtifacts:
         self.dumps: dict[str, DumpIndexEntry] = {}
         self.issues: list[StopReason] = []
         self.verified_artifacts: dict[str, str] = {}
+        self.accessed_artifacts: dict[str, str] = {}
         self.checked_states: dict[str, dict[str, Any]] = {}
         self.checked_history: set[tuple[str, str]] = set()
         self._cache: OrderedDict[str, DecodedState] = OrderedDict()
+        self._projection: ProjectionReader | None = None
+        self._projection_static_bytes = 0
         self.cache_bytes = 0
         self.peak_cache_bytes = 0
         self.manifest_sha256 = manifest_sha256
+        self.verify_artifacts = reader.verify_artifacts
+        self._versions: dict[Path, tuple[int, ...]] = {}
+        self._verified_versions: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self._verified_state_content: dict[Path, tuple[tuple[int, ...], str, str]] = {}
+        self._manifest_version = self._version(path)
+        self._index_version: tuple[int, ...] | None = None
         self._unchanged()
         self._load_index()
 
@@ -104,6 +114,7 @@ class RunArtifacts:
         budget: Budget | None = None,
         relocations: dict[str, Path] | None = None,
         normalization_output: Path | None = None,
+        verify_artifacts: bool = False,
     ) -> RunArtifacts:
         """打开 manifest、引用它的 result，或将旧 simulate v1 result 规范化后打开。
 
@@ -111,7 +122,7 @@ class RunArtifacts:
         任何初始化失败都会关闭本次 reader，防止解析 worker 泄漏。
         """
         path = Path(path).expanduser().resolve()
-        reader = KoreReader(budget)
+        reader = KoreReader(budget, verify_artifacts=verify_artifacts)
         mapping = {key: Path(value).expanduser().resolve() for key, value in (relocations or {}).items()}
         try:
             text = cls._text(path, reader.budget.max_state_bytes)
@@ -136,7 +147,7 @@ class RunArtifacts:
             from .parse_cache import configure_reader
 
             manifest_sha256 = hashlib.sha256(text.encode('utf-8')).hexdigest()
-            configure_reader(reader, manifest, manifest_sha256)
+            configure_reader(reader, manifest, manifest_sha256, run_path=path)
             return cls(path, manifest, reader, mapping, manifest_sha256)
         except BaseException:
             reader.close()
@@ -153,8 +164,12 @@ class RunArtifacts:
     def close(self) -> None:
         """停止解析 worker，清空解码缓存及当前缓存用量。"""
         self.reader.close()
+        if self._projection is not None:
+            self._projection.close()
+            self._projection = None
         self._cache.clear()
         self.cache_bytes = 0
+        self._projection_static_bytes = 0
 
     @staticmethod
     def _text(path: Path, limit: int) -> str:
@@ -179,33 +194,68 @@ class RunArtifacts:
         """分块计算文件哈希，并在每次读取前检查查询时间预算。"""
         return _hash_file(path, self._deadline)
 
+    @staticmethod
+    def _version(path: Path) -> tuple[int, ...]:
+        """用普通文件版本标记识别替换与更新，不把它当作内容校验。"""
+        try:
+            stat = path.stat()
+        except OSError as error:
+            raise TraceError(StopCode.MISSING_ARTIFACT, '工件路径缺失或不可读取', path=str(path)) from error
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _invalidate_states(self) -> None:
+        """文件更新后丢弃本运行的解析及语义检查记忆，避免混用旧值。"""
+        self._cache.clear()
+        self.cache_bytes = 0
+        self.checked_states.clear()
+        self.checked_history.clear()
+        self._verified_state_content.clear()
+        self._projection = None
+        self._projection_static_bytes = 0
+
     def _unchanged(self) -> None:
-        """重新核验 manifest 与状态索引，阻止文件变更后复用先前证据。"""
-        if self._hash(self.path) != self.manifest_sha256:
+        """在操作边界检查运行快照的文件版本，不重复扫描文件内容。"""
+        self._deadline()
+        if self._version(self.path) != self._manifest_version:
+            self._invalidate_states()
             raise TraceError(StopCode.HASH_MISMATCH, '读取期间 manifest 内容发生变化', path=str(self.path))
         if self.manifest.state_index is not None:
-            self.resolve(self.manifest.state_index)
+            path = self.resolve(self.manifest.state_index)
+            version = self._version(path)
+            if self._index_version is not None and version != self._index_version:
+                self._invalidate_states()
+                raise TraceError(StopCode.HASH_MISMATCH, '读取期间状态索引发生变化', path=str(path))
 
-    def resolve(self, ref: ArtifactRef, *, carrier: Path | None = None) -> Path:
-        """相对承载引用的 JSON 定位工件，并验证登记的大小与 SHA-256。
+    def resolve(self, ref: ArtifactRef, *, carrier: Path | None = None, verify_content: bool = True) -> Path:
+        """定位工件并检查大小；显式启用时每个文件版本校验一次内容摘要。
 
         默认载体为当前 manifest；显式重定位只改变读取位置，审计仍记录原声明路径。
-        缺失或内容不符时立即停止，不把同名文件作为替代证据。
+        默认信任采集时的摘要记录，普通文件变更使缓存失效。
         """
         self._deadline()
         declared_path = (carrier or self.path).absolute().parent / ref.path
         path = _relocated(declared_path, ref.path, self.relocations)
-        try:
-            size = path.stat().st_size
-        except OSError as error:
-            raise TraceError(StopCode.MISSING_ARTIFACT, '工件路径缺失或不可读取', path=str(path)) from error
-        if size != ref.size_bytes or self._hash(path) != ref.sha256:
+        version = self._version(path)
+        previous = self._versions.get(path)
+        if previous is not None and previous != version:
+            self._invalidate_states()
+            self._verified_versions.pop(path, None)
+            self.verified_artifacts.pop(str(declared_path), None)
+        self._versions[path] = version
+        if version[2] != ref.size_bytes:
             raise TraceError(StopCode.HASH_MISMATCH, '工件大小或 SHA-256 不一致', path=str(path), role=ref.role)
-        self.verified_artifacts[str(declared_path)] = ref.sha256
+        self.accessed_artifacts[str(declared_path)] = ref.sha256
+        if self.verify_artifacts and verify_content:
+            identity = version, ref.sha256
+            if self._verified_versions.get(path) != identity:
+                if self._hash(path) != ref.sha256:
+                    raise TraceError(StopCode.HASH_MISMATCH, '工件 SHA-256 不一致', path=str(path), role=ref.role)
+                self._verified_versions[path] = identity
+            self.verified_artifacts[str(declared_path)] = ref.sha256
         return path
 
     def verify_artifact(self, key: str) -> Path:
-        """重新核验运行元数据后，读取并验证 manifest 中指定键对应的工件。"""
+        """检查运行快照后，按本次策略定位 manifest 中指定键对应的工件。"""
         self._unchanged()
         if key not in self.manifest.artifacts:
             raise TraceError(StopCode.MISSING_ARTIFACT, 'manifest 未登记所需工件', artifact=key)
@@ -215,7 +265,7 @@ class RunArtifacts:
         """读取有总量和单行上限的 JSONL 索引，建立状态与 dump 的唯一身份表。
 
         未保留索引只记录缺口；重复身份、未登记工件及 dump 位置不一致均直接拒绝。
-        解析后再次校验索引哈希，避免读取途中被替换。
+        解析后再次检查文件版本，避免读取途中被替换。
         """
         if self.manifest.state_index is None:
             self.issues.append(StopReason(StopCode.NOT_RETAINED, '运行未记录状态索引'))
@@ -223,6 +273,7 @@ class RunArtifacts:
         if self.manifest.state_index.size_bytes > self.reader.budget.max_state_bytes:
             raise TraceError(StopCode.STATE_BYTES_BUDGET, '索引元数据超过单文件读取上限')
         path = self.resolve(self.manifest.state_index)
+        initial_version = self._versions[path]
         used_positions: set[tuple[int | None, int | None, str]] = set()
         with path.open('r', encoding='utf-8') as stream:
             while True:
@@ -250,6 +301,9 @@ class RunArtifacts:
                     used_positions.add(position)
                     self.states[entry.state_id] = entry
         self.resolve(self.manifest.state_index)
+        self._index_version = self._version(path)
+        if self._index_version != initial_version:
+            raise TraceError(StopCode.HASH_MISMATCH, '读取期间状态索引发生变化', path=str(path))
         for entry in self.states.values():
             if entry.artifact is not None and entry.artifact not in self.manifest.artifacts:
                 raise TraceError(StopCode.MISSING_ARTIFACT, '索引引用未登记的状态工件', state_id=entry.state_id)
@@ -293,6 +347,8 @@ class RunArtifacts:
             'states': dict(self.checked_states),
             'history_edges': [list(edge) for edge in sorted(self.checked_history)],
             'artifacts': dict(self.verified_artifacts),
+            'accessed_artifacts': dict(self.accessed_artifacts),
+            'artifact_verification': 'once' if self.verify_artifacts else 'none',
             'metadata_cells': list(_METADATA),
             'scope': '仅覆盖列出的状态、工件和连续前驱边',
             'semantics_binding': self.manifest.identities.get('semantics_binding', {'status': 'unknown'}),
@@ -301,10 +357,11 @@ class RunArtifacts:
     def _state(self, state_id: str) -> tuple[StateIndexEntry, DecodedState]:
         """取得已保留且求值完成的状态，返回索引记录与解码视图。
 
-        命中缓存前仍核验文件身份；缓存键同时绑定压缩工件和原始内容哈希。
+        命中缓存前检查普通文件版本；缓存键绑定运行内状态和两层内容身份。
         超出缓存预算的视图只返回而不缓存，已有视图按 LRU 淘汰；不完整状态拒绝使用。
         """
-        self._unchanged()
+        if self.verify_artifacts:
+            self._unchanged()
         entry = self.states.get(state_id)
         if entry is None:
             raise TraceError(StopCode.HISTORY_GAP, '状态索引缺少请求位置', state_id=state_id)
@@ -313,25 +370,51 @@ class RunArtifacts:
         if entry.artifact is None:
             raise TraceError(StopCode.MISSING_ARTIFACT, '该状态没有持久工件', state_id=state_id)
         ref = self.manifest.artifacts[entry.artifact]
-        if ref.role != 'state':
+        if ref.role not in {'state', 'projection_state'}:
             raise TraceError(StopCode.IDENTITY_MISMATCH, '状态索引引用了其他角色的工件', state_id=state_id)
-        path = self.resolve(ref)
-        content_hash = ref.uncompressed_sha256 if ref.compression == 'gzip' else ref.sha256
-        if entry.content_sha256 is not None and entry.content_sha256 != content_hash:
+        projected = ref.role == 'projection_state'
+        # KORE reader 在同批读取中核对两层摘要，无需提前再扫描状态文件。
+        path = self.resolve(ref, verify_content=projected)
+        content_hash = (
+            entry.content_sha256
+            if projected
+            else (ref.uncompressed_sha256 if ref.compression == 'gzip' else ref.sha256)
+        )
+        if not projected and entry.content_sha256 is not None and entry.content_sha256 != content_hash:
             raise TraceError(StopCode.HASH_MISMATCH, '索引与状态工件的原始哈希不一致', state_id=state_id)
-        assert content_hash is not None
-        # 只按原始内容摘要命中会跳过另一个 gzip 文件的解压核验，必须同时绑定两层身份。
-        cache_key = ref.sha256 + ':' + content_hash
+        if projected:
+            static_ref = self.manifest.artifacts.get('trace_projection_static')
+            if static_ref is None or static_ref.role != 'projection_static':
+                raise TraceError(StopCode.MISSING_ARTIFACT, '状态投影缺少登记的静态结构')
+            static_path = self.resolve(static_ref)
+        cache_key = f'{state_id if projected else ref.path}:{ref.sha256}:{content_hash}:{self._versions[path]}'
         decoded = self._cache.get(cache_key)
+        already_verified = (
+            self._verified_versions.get(path) == (self._versions[path], ref.sha256)
+            if projected
+            else self._verified_state_content.get(path) == (self._versions[path], ref.sha256, content_hash)
+        )
+        if self.verify_artifacts and not already_verified:
+            decoded = None
         if decoded is not None:
             self._cache.move_to_end(cache_key)
         else:
-            decoded = self.reader.read(
-                path, compression=ref.compression, artifact_sha256=ref.sha256, uncompressed_sha256=content_hash
-            )
-            if ref.uncompressed_size_bytes is not None and decoded.read_bytes != ref.uncompressed_size_bytes:
-                raise TraceError(StopCode.HASH_MISMATCH, '解压后大小与登记值不一致', state_id=state_id)
-            if decoded.view_bytes <= self.reader.budget.max_cache_bytes:
+            if projected:
+                assert static_ref is not None
+                decoded = self._read_projection(path, ref, entry, static_path, static_ref)
+            else:
+                decoded = self.reader.read(
+                    path,
+                    compression=ref.compression,
+                    artifact_sha256=ref.sha256,
+                    uncompressed_sha256=content_hash,
+                    already_verified=already_verified,
+                )
+                if self.verify_artifacts:
+                    self._verified_versions[path] = self._versions[path], ref.sha256
+                    self._verified_state_content[path] = (self._versions[path], ref.sha256, decoded.uncompressed_sha256)
+                    self.verified_artifacts[str(self.path.absolute().parent / ref.path)] = ref.sha256
+            if decoded.view_bytes + self._projection_static_bytes <= self.reader.budget.max_cache_bytes:
                 while self._cache and self.cache_bytes + decoded.view_bytes > self.reader.budget.max_cache_bytes:
                     _, evicted = self._cache.popitem(last=False)
                     self.cache_bytes -= evicted.view_bytes
@@ -350,6 +433,63 @@ class RunArtifacts:
             )
         return entry, decoded
 
+    def _read_projection(
+        self, path: Path, ref: ArtifactRef, entry: StateIndexEntry, static_path: Path, static_ref: ArtifactRef
+    ) -> DecodedState:
+        """静态结构仅加载一次；投影和旧 KORE 共用累计状态、字节和动作预算。"""
+        from .projection import ProjectionReader
+
+        if self._projection is None:
+            remaining = self.reader.budget.max_read_bytes - self.reader.read_bytes
+            if remaining <= 0:
+                raise TraceError(StopCode.READ_BYTES_BUDGET, '投影静态结构读取预算已耗尽')
+            try:
+                self._projection = ProjectionReader(
+                    static_path,
+                    run_id=self.manifest.run_id,
+                    static_sha256=static_ref.sha256,
+                    load_state=self.read_state,
+                    budget=replace(self.reader.budget, max_read_bytes=remaining),
+                    deadline=self.reader.deadline,
+                )
+            except TraceError as error:
+                self.reader.read_bytes += int(error.details.get('read_bytes', 0))
+                raise
+            self.reader.read_bytes += self._projection.read_bytes
+            self.reader.load_seconds += self._projection.load_seconds
+            self.reader.decode_seconds += self._projection.decode_seconds
+            static_bytes = self._projection.static_view_bytes
+            if static_bytes <= self.reader.budget.max_cache_bytes:
+                while self._cache and self.cache_bytes + static_bytes > self.reader.budget.max_cache_bytes:
+                    _, evicted = self._cache.popitem(last=False)
+                    self.cache_bytes -= evicted.view_bytes
+                self._projection_static_bytes = static_bytes
+                self.cache_bytes += static_bytes
+                self.peak_cache_bytes = max(self.peak_cache_bytes, self.cache_bytes)
+        reader = self._projection
+        reader.budget = self.reader.budget
+        reader.deadline = self.reader.deadline
+        reader.read_bytes, reader.states_read = self.reader.read_bytes, self.reader.states_read
+        before_load, before_decode = reader.load_seconds, reader.decode_seconds
+        try:
+            decoded = reader.read(
+                path,
+                artifact_sha256=ref.sha256,
+                source_sha256=entry.content_sha256,
+                state_id=entry.state_id,
+                predecessor=entry.predecessor,
+            )
+            if self._projection_static_bytes == 0:
+                # 静态结构本身超出缓存预算时仅作本次读取的瞬时视图，不跨状态保留。
+                return replace(decoded, view_bytes=decoded.view_bytes + reader.static_view_bytes)
+            return decoded
+        finally:
+            self.reader.read_bytes, self.reader.states_read = reader.read_bytes, reader.states_read
+            self.reader.load_seconds += reader.load_seconds - before_load
+            self.reader.decode_seconds += reader.decode_seconds - before_decode
+            if self._projection_static_bytes == 0:
+                self._projection = None
+
     def read_state(self, state_id: str) -> DecodedState:
         """读取状态并与 setup 的只读元数据比较，将核验结果记入本次审计。
 
@@ -357,6 +497,8 @@ class RunArtifacts:
         非 setup 状态必须先通过唯一 setup 基准的同样核验。
         """
         entry, decoded = self._state(state_id)
+        if state_id in self.checked_states:
+            return decoded
         if entry.phase != 'setup':
             setup_entry, setup = self._state(self.setup_id)
             self.checked_states[setup_entry.state_id] = {
@@ -394,6 +536,10 @@ class RunArtifacts:
         previous = self.states.get(entry.predecessor or '')
         if previous is None:
             raise TraceError(StopCode.HISTORY_GAP, '真实前驱未登记，不能跨越历史缺口', state_id=state_id)
+        if (previous.state_id, state_id) in self.checked_history:
+            predecessor = self.read_state(previous.state_id)
+            if (previous.state_id, state_id) in self.checked_history:
+                return predecessor
         evaluations = self.manifest.protocol.get('evaluations_per_input')
         contiguous = False
         if previous.phase == 'setup':

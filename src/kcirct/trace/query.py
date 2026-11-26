@@ -472,14 +472,14 @@ class _Query:
         写入以 history 为旧 Map；不只核对请求地址，因此其他地址的意外变化也会
         拒绝查询。缓存不保留完整 Map，命中时仍检查状态内容身份。
         """
-        writer, dimensions = self._memory_shape(signal)
-        self._previous(self._ref(signal, state_id, 'committed'))
         cache_key = state_id, signal
         if cache_key in self.memory_writes:
             cached = self.memory_writes[cache_key]
             if cached.source_sha256 != state.uncompressed_sha256:
                 raise TraceError(StopCode.HASH_MISMATCH, '写索引的源状态发生变化')
             return cached
+        writer, dimensions = self._memory_shape(signal)
+        self._previous(self._ref(signal, state_id, 'committed'))
         self._clock(writer.operands[2])
         refs = tuple(self._ref(operand, state_id, 'operand') for operand in writer.operands[1:])
         values = tuple(self._value(ref, state)[0] for ref in refs)
@@ -806,7 +806,7 @@ class _Query:
         artifacts = tuple(
             ref
             for ref in self.run.manifest.artifacts.values()
-            if str(self.run.path.absolute().parent / ref.path) in self.run.verified_artifacts
+            if str(self.run.path.absolute().parent / ref.path) in self.run.accessed_artifacts
         )
         return TraceReport(
             str(uuid4()),
@@ -841,10 +841,15 @@ class _Query:
 
 
 def query(
-    run: RunArtifacts, request: QueryRequest, *, check: CheckRecord | None = None, check_carrier: Path | None = None
+    run: RunArtifacts,
+    request: QueryRequest,
+    *,
+    check: CheckRecord | None = None,
+    check_carrier: Path | None = None,
+    topology: TraceTopology | None = None,
 ) -> TraceReport:
     """公共查询逻辑；每次由门面创建匹配 request.budget 的独立 RunArtifacts。"""
-    topology = TraceTopology.from_run(run)
+    topology = topology or TraceTopology.from_run(run)
     binding = topology.resolve(request.target)
     if check is not None:
         from .checks import normalize_check

@@ -23,6 +23,12 @@ def add_session_args(parser: ArgumentParser) -> None:
         child.add_argument('--actor', required=True, help='如 human:alice、agent:codex、tool:batch；不推断人工耗时')
         child.add_argument('--output', type=Path, required=True, help='必须尚不存在的动作结果 JSON')
         child.add_argument('--relocations', type=Path)
+        child.add_argument(
+            '--verify-artifacts',
+            action='store_true',
+            default=None,
+            help='每个工件核验一次内容哈希；新会话默认关闭，恢复时默认沿用会话设置',
+        )
         if action == 'create':
             child.add_argument('--run', type=Path, required=True)
             child.add_argument('--session-budget', type=Path, help='SessionBudget JSON；固定累计预算')
@@ -53,7 +59,10 @@ def execute_session(arguments: dict[str, Any]) -> dict[str, Any]:
     budget_path = arguments.get('budget')
     budget = Budget.from_json(Path(budget_path).read_text()) if budget_path is not None else Budget()
     relocations_path = arguments.get('relocations')
-    relocations = load_relocations(relocations_path) if relocations_path is not None else {}
+    verify = arguments.get('verify_artifacts')
+    relocations = (
+        load_relocations(relocations_path, verify_artifacts=bool(verify)) if relocations_path is not None else {}
+    )
     if action == 'create':
         assert request is not None
         session_budget_path = arguments.get('session_budget')
@@ -61,7 +70,7 @@ def execute_session(arguments: dict[str, Any]) -> dict[str, Any]:
             SessionBudget.from_json(Path(session_budget_path).read_text()) if session_budget_path is not None else None
         )
         opened = InvestigationSession.create(
-            TraceRun.open(arguments['run'], relocations=relocations),
+            TraceRun.open(arguments['run'], relocations=relocations, verify_artifacts=bool(verify)),
             request,
             arguments['session'],
             actor=actor,
@@ -69,7 +78,9 @@ def execute_session(arguments: dict[str, Any]) -> dict[str, Any]:
             check_carrier=request_path,
         )
     else:
-        opened = InvestigationSession.resume(arguments['session'], actor=actor, budget=budget, relocations=relocations)
+        opened = InvestigationSession.resume(
+            arguments['session'], actor=actor, budget=budget, relocations=relocations, verify_artifacts=verify
+        )
     with opened as session:
         location = None
         if action == 'query':

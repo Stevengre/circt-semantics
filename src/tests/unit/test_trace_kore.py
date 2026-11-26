@@ -26,6 +26,8 @@ from kcirct.trace.model import StopCode, TraceError
 if TYPE_CHECKING:
     from pyk.kore.syntax import Pattern
 
+    from kcirct.trace.kore import Term
+
 FIXTURE = Path(__file__).parents[1] / 'resources/trace/unit/minimal-state.kore'
 
 
@@ -210,3 +212,24 @@ def test_malformed_or_trailing_kore_is_rejected(tmp_path: Path, content: str) ->
     with KoreReader() as reader, pytest.raises(TraceError) as caught:
         reader.read(path)
     assert caught.value.code == StopCode.INVALID_INPUT
+
+
+def test_repeated_signal_access_reuses_materialized_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一个信号多次读取不再遍历完整 Map；不同视图仍分别保留原值。"""
+    import kcirct.trace.kore as kore
+
+    with KoreReader() as reader:
+        state = reader.read(FIXTURE)
+    original = kore.string_map
+    calls = []
+
+    def counted(term: Term) -> dict[str, Term]:
+        calls.append(term)
+        return original(term)
+
+    monkeypatch.setattr(kore, 'string_map', counted)
+    signals, history = state.signals, state.history
+    for _ in range(20):
+        assert state.signals is signals
+        assert state.history is history
+    assert len(calls) == 2

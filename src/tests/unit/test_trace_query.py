@@ -381,10 +381,10 @@ def test_profile_requires_actual_source_and_compiled_bytes(tmp_path: Path, monke
     """验证真实源码及定义可绑定解释器，源码内容随后变化会触发哈希冲突。"""
     path = small_run(tmp_path)
     _test_profile_bundle(path, monkeypatch)
-    with RunArtifacts.open(path) as run:
+    with RunArtifacts.open(path, verify_artifacts=True) as run:
         assert bind_semantics(run).binding == 'source_and_definition_verified'
     (tmp_path / 'rules.md').write_text('modified rule')
-    with RunArtifacts.open(path) as run, pytest.raises(TraceError) as caught:
+    with RunArtifacts.open(path, verify_artifacts=True) as run, pytest.raises(TraceError) as caught:
         bind_semantics(run)
     assert caught.value.code == StopCode.HASH_MISMATCH
 

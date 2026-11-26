@@ -268,6 +268,8 @@ def normalized_evidence(report: TraceReport) -> dict[str, Any]:
     if isinstance(scope.get('audit'), dict):
         audit = dict(scope['audit'])
         audit['artifacts'] = sorted(audit.get('artifacts', {}).values())
+        if 'accessed_artifacts' in audit:
+            audit['accessed_artifacts'] = sorted(audit['accessed_artifacts'].values())
         audit['history_edges'] = sorted(audit.get('history_edges', []))
         scope['audit'] = audit
     if isinstance(scope.get('memory_writes'), list):
@@ -308,11 +310,11 @@ def _side(run: RunArtifacts, side: PairSide, contract: PairContract, profile: Se
         raise TraceError(StopCode.IDENTITY_MISMATCH, '运行与双运行合同身份不同')
     if _role(run, 'execution_ir').sha256 != side.execution_ir_sha256:
         raise TraceError(StopCode.IDENTITY_MISMATCH, '执行 IR 与双运行合同不同')
-    if profile.binding != 'source_and_definition_verified' or (
+    if profile.binding not in {'source_and_definition_verified', 'source_and_definition_recorded'} or (
         profile.source_sha256,
         profile.definition_sha256,
     ) != (contract.semantics_source_sha256, contract.definition_sha256):
-        raise TraceError(StopCode.UNSUPPORTED_SEMANTICS, '双运行只接受合同指定且源码和编译定义均已核验的同一 profile')
+        raise TraceError(StopCode.UNSUPPORTED_SEMANTICS, '双运行只接受合同指定且源码和编译定义身份一致的同一 profile')
     expected = {
         'evaluations_per_input': contract.evaluations_per_input,
         'timescale': contract.timescale,
@@ -575,7 +577,11 @@ def _validate_pair(
         'initial_state': {'status': 'verified', 'coverage': 'all_storage', 'left': initials[0], 'right': initials[1]},
         'initial_clocks': {'status': 'verified', 'values': clock_states[0]},
         'profile': {
-            'status': 'source_and_definition_verified',
+            'status': (
+                'source_and_definition_verified'
+                if left_profile.binding == right_profile.binding == 'source_and_definition_verified'
+                else 'source_and_definition_recorded'
+            ),
             'source_sha256': left_profile.source_sha256,
             'definition_sha256': left_profile.definition_sha256,
         },

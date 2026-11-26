@@ -44,6 +44,12 @@ def _add_simulate_args(parser: ArgumentParser) -> None:
     parser.add_argument('--parser', type=Path, help='可复用的 TopLevel parser，默认在工作目录生成')
     parser.add_argument('--timeout', type=float, default=120, help='每次外部命令的超时秒数，默认 120')
     parser.add_argument('--keep-states', action='store_true', help='用 gzip 保存每一次求值的 Kore 状态及索引')
+    parser.add_argument(
+        '--trace-format',
+        choices=('json', 'kore'),
+        default='json',
+        help='追踪记录格式；默认 json 保存静态结构和每次求值的动态状态，kore 使用旧归档流程',
+    )
 
 
 def _add_trace_args(parser: ArgumentParser) -> None:
@@ -88,6 +94,16 @@ def _add_trace_args(parser: ArgumentParser) -> None:
     checks.add_argument('--output', type=Path, required=True)
     checks.add_argument('--relocations', type=Path)
     checks.add_argument('--normalization-output', type=Path)
+
+    convert = actions.add_parser('convert', help='将已有 Kore 运行一次性转换为静态结构和动态 JSON 记录')
+    convert.add_argument('--run', type=Path, required=True)
+    convert.add_argument('--output', type=Path, required=True, help='必须尚不存在的新运行目录')
+    convert.add_argument('--relocations', type=Path)
+    convert.add_argument('--budget', type=Path, help='转换过程的 Budget JSON')
+    for child in (query, compare, targets, checks, convert):
+        child.add_argument(
+            '--verify-artifacts', action='store_true', help='每个实际使用的工件核验一次内容哈希；默认关闭'
+        )
 
     link = actions.add_parser('link', help='关联假设或后续测试、重放、回归结果')
     link.add_argument('--report', type=Path, required=True)
@@ -421,6 +437,7 @@ def exec_simulate(**kwargs: Any) -> None:
             parser=kwargs.get('parser'),
             timeout=kwargs.get('timeout', 120),
             keep_states=kwargs.get('keep_states', False),
+            trace_format=kwargs.get('trace_format', 'json'),
         )
     except OSError as error:
         raise SystemExit(f'simulate 无法建立独立工作目录：{error}') from error
@@ -523,10 +540,26 @@ def exec_trace(**kwargs: Any) -> None:
             )
             print(json.dumps({'report_id': report.report_id, 'output': str(kwargs['output'])}, ensure_ascii=False))
             return
+        if action == 'convert':
+            from .trace import load_relocations
+            from .trace.model import Budget
+            from .trace.projection import export_projection
+
+            verify = kwargs.get('verify_artifacts', False)
+            relocations = (
+                load_relocations(kwargs['relocations'], verify_artifacts=verify) if kwargs.get('relocations') else None
+            )
+            budget = Budget.from_json(kwargs['budget'].read_text()) if kwargs.get('budget') else None
+            path = export_projection(
+                kwargs['run'], kwargs['output'], verify_artifacts=verify, budget=budget, relocations=relocations
+            )
+            print(json.dumps({'trace_manifest': str(path), 'artifact_verification': 'once' if verify else 'none'}))
+            return
         trace_run = TraceRun.open(
             kwargs['run'],
             relocations=kwargs.get('relocations'),
             normalization_output=kwargs.get('normalization_output'),
+            verify_artifacts=kwargs.get('verify_artifacts', False),
         )
         if action == 'compare':
             from .trace.comparison import PairContract, PairRequest, compare_runs
@@ -546,7 +579,11 @@ def exec_trace(**kwargs: Any) -> None:
             if reference_path is None and kwargs.get('reference_relocations') is not None:
                 raise TraceError(StopCode.INVALID_INPUT, '无参考运行时不能提供参考重定位')
             reference = (
-                TraceRun.open(reference_path, relocations=kwargs.get('reference_relocations'))
+                TraceRun.open(
+                    reference_path,
+                    relocations=kwargs.get('reference_relocations'),
+                    verify_artifacts=kwargs.get('verify_artifacts', False),
+                )
                 if reference_path is not None
                 else None
             )
